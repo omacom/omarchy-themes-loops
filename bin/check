@@ -1,6 +1,5 @@
 #!/bin/bash
-# Each loop must play in place of exactly one still of the same name in its
-# theme, in the format docs/theming.md asks for.
+# Each loop and its optional @32x9 companion play in place of one theme still.
 # Usage: bin/check <omarchy-themes-backgrounds checkout>
 
 set -euo pipefail
@@ -12,20 +11,36 @@ command -v ffprobe >/dev/null || { echo "bin/check needs ffprobe, from ffmpeg" >
 
 # One value per line; nothing at all when ffprobe cannot read the file.
 probe() {
-  ffprobe -v error -select_streams v:0 -show_entries "$1" -of default=noprint_wrappers=1:nokey=1 "$2" 2>/dev/null || true
+  ffprobe -v error -select_streams "${3:-v:0}" -show_entries "$1" -of default=noprint_wrappers=1:nokey=1 "$2" 2>/dev/null || true
+}
+
+# Compare presentation times, not just average fps: a dropped frame and a
+# duplicate can leave the average unchanged. Packet order can vary by encoder.
+timing() {
+  ffprobe -v error -select_streams v:0 -show_entries stream=duration,nb_frames,avg_frame_rate:format=duration:packet=pts_time \
+    -of default=noprint_wrappers=1 "$1" | LC_ALL=C sort
 }
 
 failed=0
 count=0
 for loop in */*.mp4; do
+  ((++count))
   theme=${loop%%/*}
   stem=${loop##*/}
   stem=${stem%.mp4}
+  stem=${stem%@32x9}
+  if [[ -z $stem || $stem == *@* ]]; then
+    echo "$loop: expected <name>.mp4 or <name>@32x9.mp4" >&2
+    failed=1
+    continue
+  fi
+  canonical=$theme/$stem.mp4
   problems=()
 
   # Any case of image extension, as omarchy itself accepts.
   stills=()
   for still in "$backgrounds/$theme/$stem".*; do
+    [[ -f $still && ${still%.*} == "$backgrounds/$theme/$stem" ]] || continue
     case ${still,,} in
       *.jpg | *.jpeg | *.png | *.bmp | *.webp) stills+=("$still") ;;
     esac
@@ -59,7 +74,25 @@ for loop in */*.mp4; do
   [[ $duration =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v d="$duration" 'BEGIN { exit !(d <= 20) }' ||
     problems+=("lasts ${duration:-an unknown time}, not twenty seconds or less")
 
-  if ((${#stills[@]} == 1)); then
+  if [[ $loop != "$canonical" ]]; then
+    size=$(probe stream=width,height,sample_aspect_ratio:stream_side_data=rotation "$loop" | paste -sd' ')
+    read -r width height sar rotation <<<"$size"
+    if [[ $width =~ ^[1-9][0-9]*$ && $height =~ ^[1-9][0-9]*$ ]]; then
+      ((width <= 5120 && height <= 1440)) || problems+=("${width}x$height exceeds 5120x1440")
+      drift=$((height * 32 - width * 9))
+      ((${drift#-} <= 32)) || problems+=("${width}x$height is not 32:9")
+      [[ $sar == 1:1 || $sar == N/A ]] || problems+=("non-square pixels")
+      [[ ${rotation:-0} == 0 ]] || problems+=("rotated video")
+    else
+      problems+=("its size could not be read")
+    fi
+    [[ -z $(probe stream=index "$loop" a) ]] || problems+=("has audio")
+    if [[ ! -f $canonical ]]; then
+      problems+=("missing $canonical")
+    elif ! original=$(timing "$canonical") || ! wide=$(timing "$loop") || [[ $wide != "$original" ]]; then
+      problems+=("duration, frame count or cadence differs from $canonical")
+    fi
+  elif ((${#stills[@]} == 1)); then
     size=$(probe stream=width,height "$loop" | paste -sd' ')
     still_size=$(probe stream=width,height "${stills[0]}" | paste -sd' ')
     if [[ $size =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
@@ -82,7 +115,6 @@ for loop in */*.mp4; do
     echo "$loop: $problem" >&2
     failed=1
   done
-  ((++count))
 done
 
 ((count > 0)) || { echo "no loops found" >&2; exit 1; }
